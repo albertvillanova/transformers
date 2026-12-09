@@ -151,49 +151,6 @@ class Dots3NoteTextRotaryEmbedding(nn.Module):
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
 
-def prepare_indexer_keys(
-    keys: torch.Tensor,
-    attention_mask: torch.Tensor,
-    **kwargs: Unpack[TransformersKwargs],
-) -> torch.Tensor:
-    """
-    Compact incoming valid tokens. The attention mask contains cumulative valid-token counts,
-    allowing us to store indexer keys independently of padding.
-
-    Example:
-        Tokens:          [PAD, A, B, PAD, C]
-        Cumulative mask: [0, 0, 1, 2, 2, 3]
-        Indexer keys:    [A, B, C, 0, 0]
-
-    Output shape:
-        - Keys `(batch_size, seq_length, dim)`
-
-    NOTE:
-        - Unused slots are retained to keep uniform shapes across the batch.
-          They will be filtered out later on in `select_indexer_tokens`.
-        - Packed sequences may introduce additional slots at sequence boundaries.
-    """
-    batch_size, seq_length, dim = keys.shape
-
-    # Packed masks reserve additional capacity in their negative prefix
-    capacity = attention_mask.shape[-1] - 1 if attention_mask.ndim == 1 else seq_length
-
-    counts = torch.atleast_2d(attention_mask[..., -(seq_length + 1) :])
-
-    # Store valid tokens relative to the previously seen valid-token count
-    slots = (counts[:, 1:] - counts[:, :1] - 1).clamp_min(0)
-    valid = counts.diff(dim=1) > 0
-
-    compacted = keys.new_zeros(batch_size, capacity, dim)
-    compacted.scatter_add_(
-        1,
-        slots[..., None].expand_as(keys),
-        keys.masked_fill(~valid[..., None], 0),
-    )
-
-    return compacted
-
-
 def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
     """Select the highest-scoring entries, returning -1 for masked selections."""
     k = min(budget, scores.shape[-1])
@@ -250,6 +207,82 @@ def select_indexer_tokens(
         - 1  # boundary
         + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
     )
+
+
+@use_kernel_forward_from_hub("Dots3NoteTextIndexerSelector")
+class Dots3NoteTextIndexerSelector(nn.Module):
+    """
+    Scores the indexer keys against each query and selects the top-k tokens.
+
+    The scoring logic computes:
+        index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,t,:])))
+
+    Scoring and selection share one layer so that a Hub kernel can replace both together, e.g. to never build the
+    full `[B, S, T]` scores.
+    """
+
+    def __init__(self, config: "Dots3NoteTextConfig"):
+        super().__init__()
+        self.index_topk: int = config.index_topk
+        self.softmax_scale = config.index_head_dim**-0.5
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        weights: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
+        scores = F.relu(scores * self.softmax_scale)
+        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
+
+        # Convert selection back to its token indices
+        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
+
+
+def prepare_indexer_keys(
+    keys: torch.Tensor,
+    attention_mask: torch.Tensor,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    """
+    Compact incoming valid tokens. The attention mask contains cumulative valid-token counts,
+    allowing us to store indexer keys independently of padding.
+
+    Example:
+        Tokens:          [PAD, A, B, PAD, C]
+        Cumulative mask: [0, 0, 1, 2, 2, 3]
+        Indexer keys:    [A, B, C, 0, 0]
+
+    Output shape:
+        - Keys `(batch_size, seq_length, dim)`
+
+    NOTE:
+        - Unused slots are retained to keep uniform shapes across the batch.
+          They will be filtered out later on in `select_indexer_tokens`.
+        - Packed sequences may introduce additional slots at sequence boundaries.
+    """
+    batch_size, seq_length, dim = keys.shape
+
+    # Packed masks reserve additional capacity in their negative prefix
+    capacity = attention_mask.shape[-1] - 1 if attention_mask.ndim == 1 else seq_length
+
+    counts = torch.atleast_2d(attention_mask[..., -(seq_length + 1) :])
+
+    # Store valid tokens relative to the previously seen valid-token count
+    slots = (counts[:, 1:] - counts[:, :1] - 1).clamp_min(0)
+    valid = counts.diff(dim=1) > 0
+
+    compacted = keys.new_zeros(batch_size, capacity, dim)
+    compacted.scatter_add_(
+        1,
+        slots[..., None].expand_as(keys),
+        keys.masked_fill(~valid[..., None], 0),
+    )
+
+    return compacted
 
 
 def apply_rotary_pos_emb_interleave(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
@@ -321,6 +354,7 @@ class Dots3NoteTextIndexer(nn.Module):
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
         self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
         self.softmax_scale = self.head_dim**-0.5
+        self.selector = Dots3NoteTextIndexerSelector(config)
 
     @torch.no_grad()
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
