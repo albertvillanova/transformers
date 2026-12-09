@@ -15,6 +15,7 @@
 from collections.abc import Callable
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from huggingface_hub.dataclasses import strict
 
@@ -133,6 +134,11 @@ class GlmMoeDsaRotaryEmbedding(LlamaRotaryEmbedding):
 
 
 class GlmMoeDsaIndexer(DeepseekV32Indexer):
+    def __init__(self, config: "GlmMoeDsaConfig", layer_idx: int):
+        super().__init__(config, layer_idx)
+        del self.selector
+        self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
+
     @torch.no_grad()
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -327,6 +333,7 @@ class GlmMoeDsaDecoderLayer(DeepseekV32DecoderLayer):
 
 
 class GlmMoeDsaPreTrainedModel(DeepseekV32PreTrainedModel):
+    _keep_in_fp32_modules = ["indexer.weights_proj"]
     _keys_to_ignore_on_load_unexpected = [r"model\.layers\.78.*"]
 
 

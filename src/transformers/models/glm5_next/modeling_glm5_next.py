@@ -871,79 +871,6 @@ def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool =
     return indices.masked_fill(top_scores == float("-inf"), -1)
 
 
-def select_indexer_tokens(
-    scores: torch.Tensor,
-    attention_mask: torch.Tensor,
-    budget: int,
-    **kwargs: Unpack[TransformersKwargs],
-) -> torch.Tensor:
-    """
-    Select causal tokens, accounting for padding and packed sequence boundaries.
-
-    The budget counts tokens, and selected valid-token ranks are converted into physical KV indices.
-
-    Example with budget=2:
-        Tokens:                     [PAD, A, B, PAD, C, D, E]
-        Cumulative mask:            [0, 0, 1, 2, 2, 3, 4, 5]
-        Selected tokens:            [C, D]
-        Valid-token ranks in mask:  [2, 3]
-        Physical indices:           [4, 5]
-
-    Finally, we pad unavailable token selections with -1 to keep uniform shapes.
-    """
-    attention_mask = torch.atleast_2d(attention_mask)
-    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
-    increments = counts.diff(dim=1)
-    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
-
-    # A jump in the counts marks a new packed sequence
-    first_token = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
-
-    # Only causal tokens belonging to the current sequence are visible
-    candidates = torch.arange(scores.shape[-1], device=scores.device)
-    invalid = (candidates < first_token) | (candidates >= query_counts)
-    scores = scores.masked_fill(invalid, float("-inf"))
-
-    indices = select_topk_indices(scores, budget)
-
-    if indices.shape[-1] < budget:
-        indices = F.pad(indices, (0, budget - indices.shape[-1]), value=-1)
-
-    # Convert ranks into KV indices
-    return (
-        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
-        - 1  # boundary
-        + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
-    )
-
-
-@use_kernel_forward_from_hub("Glm5NextTextIndexerSelect")
-def score_and_select_indexer_tokens(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    weights: torch.Tensor,
-    attention_mask: torch.Tensor,
-    softmax_scale: float,
-    budget: int,
-    **kwargs: Unpack[TransformersKwargs],
-) -> torch.Tensor:
-    """
-    Score the indexer keys against each query and select the top-k tokens.
-
-    The scoring logic computes:
-        index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,t,:])))
-
-    Scoring and selection share one function so that a Hub kernel can replace both together, e.g. to never build the
-    full `[B, S, T]` scores.
-    """
-    scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-    scores = F.relu(scores * softmax_scale)
-    scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-
-    # Convert selection back to its token indices
-    return select_indexer_tokens(scores, attention_mask, budget, **kwargs)
-
-
 def prepare_compression_groups(
     states: torch.Tensor,
     attention_mask: torch.Tensor,
@@ -1077,7 +1004,6 @@ def select_compression_indices(
     )
 
 
-@use_kernelized_func(score_and_select_indexer_tokens)
 class Glm5NextTextIndexer(nn.Module):
     """GLM DSA indexer with learned key-pool compression."""
 
@@ -1096,8 +1022,8 @@ class Glm5NextTextIndexer(nn.Module):
         self.wq_b = nn.Linear(self.q_lora_rank, self.n_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(self.hidden_size, self.head_dim, bias=False)
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
-        self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
         self.softmax_scale = self.head_dim**-0.5
+        self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
 
         self.index_kpool = config.index_kpool
         self.index_kpool_always_select_tail = config.index_kpool_always_select_tail

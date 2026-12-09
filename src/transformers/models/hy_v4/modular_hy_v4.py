@@ -206,6 +206,7 @@ class HYV4Indexer(DeepseekV32Indexer):
     def __init__(self, config: HYV4Config, layer_idx: int):
         super().__init__(config, layer_idx)
         self.k_norm = nn.LayerNorm(self.head_dim, eps=config.rms_norm_eps, dtype=torch.float32)
+        del self.selector
         self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False, dtype=torch.float32)
 
     @torch.no_grad()

@@ -55,7 +55,6 @@ _MODEL_TO_CONVERSION_PATTERN = {
     "afmoe": "qwen2_moe",
     "deepseek_v2": "qwen2_moe",
     "deepseek_v3": "qwen2_moe",
-    "deepseek_v32": "qwen2_moe",
     "dots1": "qwen2_moe",
     "ernie4_5_moe": "qwen2_moe",
     "glm4_moe": "qwen2_moe",
@@ -518,6 +517,10 @@ def _build_checkpoint_conversion_mapping():
             # leave those bare names untouched and the gate MLP would be quantized by mistake.
             WeightRenaming(source_patterns=r"W_down", target_patterns="mlp.fc1"),
             WeightRenaming(source_patterns=r"W_up", target_patterns="mlp.fc2"),
+            # The indexer's head weights live in its selector
+            WeightRenaming(
+                source_patterns=r"\.indexer\.weights_proj\.", target_patterns=r".indexer.selector.weights_proj."
+            ),
             # The released checkpoints fuse the query up-projection and the attention output gate into a
             # single `q_b_proj` (vLLM layout); the model keeps it fused under the clearer name `q_gate_proj`
             # and splits the activation in the forward. A plain rename (kept fp8-safe: no weight split, and
@@ -2498,6 +2501,12 @@ def _build_checkpoint_conversion_mapping():
 
     mapping["kimi_k25"] += mapping["qwen2_moe"].copy()
 
+    mapping["deepseek_v32"] = mapping["qwen2_moe"].copy() + [
+        # The indexer's head weights live in its selector
+        WeightRenaming(
+            source_patterns=r"\.indexer\.weights_proj\.", target_patterns=r".indexer.selector.weights_proj."
+        ),
+    ]
     mapping["minicpm5_moe"] = mapping["qwen2_moe"].copy()
     mapping["minicpm5_moe"].append(
         WeightRenaming(source_patterns="self_attn.q_proj", target_patterns="self_attn.q_gate_proj")

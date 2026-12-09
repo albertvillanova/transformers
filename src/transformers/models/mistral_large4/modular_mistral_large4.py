@@ -319,6 +319,8 @@ class MistralLarge4TextIndexer(DeepseekV32Indexer):
     def __init__(self, config: MistralLarge4TextConfig, layer_idx: int):
         super().__init__(config, layer_idx)
         del self.q_lora_rank
+        del self.selector
+        self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
         self.q_input_norm = nn.LayerNorm(config.hidden_size, eps=1e-6)
         self.wq_b = nn.Linear(config.hidden_size, self.n_heads * self.head_dim, bias=False)
         self.softmax_scaling = MistralLarge4TextSoftmaxScaling(self.n_heads)
