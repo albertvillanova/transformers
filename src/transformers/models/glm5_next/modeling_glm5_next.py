@@ -917,37 +917,31 @@ def select_indexer_tokens(
     )
 
 
-@use_kernel_forward_from_hub("Glm5NextTextIndexerSelector")
-class Glm5NextTextIndexerSelector(nn.Module):
+@use_kernel_forward_from_hub("Glm5NextTextIndexerSelect")
+def score_and_select_indexer_tokens(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    weights: torch.Tensor,
+    attention_mask: torch.Tensor,
+    softmax_scale: float,
+    budget: int,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
     """
-    Scores the indexer keys against each query and selects the top-k tokens.
+    Score the indexer keys against each query and select the top-k tokens.
 
     The scoring logic computes:
         index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,t,:])))
 
-    Scoring and selection share one layer so that a Hub kernel can replace both together, e.g. to never build the
+    Scoring and selection share one function so that a Hub kernel can replace both together, e.g. to never build the
     full `[B, S, T]` scores.
     """
+    scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
+    scores = F.relu(scores * softmax_scale)
+    scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
-    def __init__(self, config: "Glm5NextTextConfig"):
-        super().__init__()
-        self.index_topk: int = config.index_topk
-        self.softmax_scale = config.index_head_dim**-0.5
-
-    def forward(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        weights: torch.Tensor,
-        attention_mask: torch.Tensor,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> torch.Tensor:
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-        scores = F.relu(scores * self.softmax_scale)
-        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-
-        # Convert selection back to its token indices
-        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
+    # Convert selection back to its token indices
+    return select_indexer_tokens(scores, attention_mask, budget, **kwargs)
 
 
 def prepare_compression_groups(
@@ -1083,6 +1077,7 @@ def select_compression_indices(
     )
 
 
+@use_kernelized_func(score_and_select_indexer_tokens)
 class Glm5NextTextIndexer(nn.Module):
     """GLM DSA indexer with learned key-pool compression."""
 
@@ -1103,7 +1098,6 @@ class Glm5NextTextIndexer(nn.Module):
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
         self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
         self.softmax_scale = self.head_dim**-0.5
-        self.selector = Glm5NextTextIndexerSelector(config)
 
         self.index_kpool = config.index_kpool
         self.index_kpool_always_select_tail = config.index_kpool_always_select_tail

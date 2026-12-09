@@ -30,7 +30,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, KVSharingDict
 from ...generation import GenerationMixin
-from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
+from ...integrations import use_experts_implementation, use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
@@ -145,6 +145,49 @@ class MistralLarge4TextSoftmaxScaling(nn.Module):
         return query_states * scale.unsqueeze(-1)
 
 
+def prepare_indexer_keys(
+    keys: torch.Tensor,
+    attention_mask: torch.Tensor,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    """
+    Compact incoming valid tokens. The attention mask contains cumulative valid-token counts,
+    allowing us to store indexer keys independently of padding.
+
+    Example:
+        Tokens:          [PAD, A, B, PAD, C]
+        Cumulative mask: [0, 0, 1, 2, 2, 3]
+        Indexer keys:    [A, B, C, 0, 0]
+
+    Output shape:
+        - Keys `(batch_size, seq_length, dim)`
+
+    NOTE:
+        - Unused slots are retained to keep uniform shapes across the batch.
+          They will be filtered out later on in `select_indexer_tokens`.
+        - Packed sequences may introduce additional slots at sequence boundaries.
+    """
+    batch_size, seq_length, dim = keys.shape
+
+    # Packed masks reserve additional capacity in their negative prefix
+    capacity = attention_mask.shape[-1] - 1 if attention_mask.ndim == 1 else seq_length
+
+    counts = torch.atleast_2d(attention_mask[..., -(seq_length + 1) :])
+
+    # Store valid tokens relative to the previously seen valid-token count
+    slots = (counts[:, 1:] - counts[:, :1] - 1).clamp_min(0)
+    valid = counts.diff(dim=1) > 0
+
+    compacted = keys.new_zeros(batch_size, capacity, dim)
+    compacted.scatter_add_(
+        1,
+        slots[..., None].expand_as(keys),
+        keys.masked_fill(~valid[..., None], 0),
+    )
+
+    return compacted
+
+
 def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
     """Select the highest-scoring entries, returning -1 for masked selections."""
     k = min(budget, scores.shape[-1])
@@ -203,80 +246,31 @@ def select_indexer_tokens(
     )
 
 
-@use_kernel_forward_from_hub("MistralLarge4TextIndexerSelector")
-class MistralLarge4TextIndexerSelector(nn.Module):
+@use_kernel_forward_from_hub("MistralLarge4TextIndexerSelect")
+def score_and_select_indexer_tokens(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    weights: torch.Tensor,
+    attention_mask: torch.Tensor,
+    softmax_scale: float,
+    budget: int,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
     """
-    Scores the indexer keys against each query and selects the top-k tokens.
+    Score the indexer keys against each query and select the top-k tokens.
 
     The scoring logic computes:
         index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,t,:])))
 
-    Scoring and selection share one layer so that a Hub kernel can replace both together, e.g. to never build the
+    Scoring and selection share one function so that a Hub kernel can replace both together, e.g. to never build the
     full `[B, S, T]` scores.
     """
+    scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
+    scores = F.relu(scores * softmax_scale)
+    scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
-    def __init__(self, config: "MistralLarge4TextConfig"):
-        super().__init__()
-        self.index_topk: int = config.index_topk
-        self.softmax_scale = config.index_head_dim**-0.5
-
-    def forward(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        weights: torch.Tensor,
-        attention_mask: torch.Tensor,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> torch.Tensor:
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-        scores = F.relu(scores * self.softmax_scale)
-        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-
-        # Convert selection back to its token indices
-        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
-
-
-def prepare_indexer_keys(
-    keys: torch.Tensor,
-    attention_mask: torch.Tensor,
-    **kwargs: Unpack[TransformersKwargs],
-) -> torch.Tensor:
-    """
-    Compact incoming valid tokens. The attention mask contains cumulative valid-token counts,
-    allowing us to store indexer keys independently of padding.
-
-    Example:
-        Tokens:          [PAD, A, B, PAD, C]
-        Cumulative mask: [0, 0, 1, 2, 2, 3]
-        Indexer keys:    [A, B, C, 0, 0]
-
-    Output shape:
-        - Keys `(batch_size, seq_length, dim)`
-
-    NOTE:
-        - Unused slots are retained to keep uniform shapes across the batch.
-          They will be filtered out later on in `select_indexer_tokens`.
-        - Packed sequences may introduce additional slots at sequence boundaries.
-    """
-    batch_size, seq_length, dim = keys.shape
-
-    # Packed masks reserve additional capacity in their negative prefix
-    capacity = attention_mask.shape[-1] - 1 if attention_mask.ndim == 1 else seq_length
-
-    counts = torch.atleast_2d(attention_mask[..., -(seq_length + 1) :])
-
-    # Store valid tokens relative to the previously seen valid-token count
-    slots = (counts[:, 1:] - counts[:, :1] - 1).clamp_min(0)
-    valid = counts.diff(dim=1) > 0
-
-    compacted = keys.new_zeros(batch_size, capacity, dim)
-    compacted.scatter_add_(
-        1,
-        slots[..., None].expand_as(keys),
-        keys.masked_fill(~valid[..., None], 0),
-    )
-
-    return compacted
+    # Convert selection back to its token indices
+    return select_indexer_tokens(scores, attention_mask, budget, **kwargs)
 
 
 def apply_rotary_pos_emb_interleave(
@@ -322,6 +316,7 @@ def apply_rotary_pos_emb_interleave(
     return q_embed, k_embed
 
 
+@use_kernelized_func(score_and_select_indexer_tokens)
 class MistralLarge4TextIndexer(nn.Module):
     """Indexer from glm_moe_dsa, but since there is no Q-LoRA in the attention, the indexer queries are derived from
     hidden states, using norm -> proj -> softmax scaling. Also, for layers with no RoPE, the indexer does not use RoPE
@@ -342,7 +337,6 @@ class MistralLarge4TextIndexer(nn.Module):
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
         self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
         self.softmax_scale = self.head_dim**-0.5
-        self.selector = MistralLarge4TextIndexerSelector(config)
         self.q_input_norm = nn.LayerNorm(config.hidden_size, eps=1e-6)
         self.softmax_scaling = MistralLarge4TextSoftmaxScaling(self.n_heads)
         self.use_rope = config.no_rope_layers[layer_idx]

@@ -31,7 +31,7 @@ from huggingface_hub.dataclasses import strict
 
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
-from ...integrations import use_kernel_forward_from_hub
+from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask
 from ...modeling_outputs import MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -273,39 +273,34 @@ def select_indexer_tokens(
     )
 
 
-@use_kernel_forward_from_hub("DeepseekV32IndexerSelector")
-class DeepseekV32IndexerSelector(nn.Module):
+@use_kernel_forward_from_hub("DeepseekV32IndexerSelect")
+def score_and_select_indexer_tokens(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    weights: torch.Tensor,
+    attention_mask: torch.Tensor,
+    softmax_scale: float,
+    budget: int,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
     """
-    Scores the indexer keys against each query and selects the top-k tokens.
+    Score the indexer keys against each query and select the top-k tokens.
 
     The scoring logic computes:
         index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,t,:])))
 
-    Scoring and selection share one layer so that a Hub kernel can replace both together, e.g. to never build the
+    Scoring and selection share one function so that a Hub kernel can replace both together, e.g. to never build the
     full `[B, S, T]` scores.
     """
+    scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
+    scores = F.relu(scores * softmax_scale)
+    scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
-    def __init__(self, config: "DeepseekV32Config"):
-        super().__init__()
-        self.index_topk: int = config.index_topk
-        self.softmax_scale = config.index_head_dim**-0.5
-
-    def forward(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        weights: torch.Tensor,
-        attention_mask: torch.Tensor,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> torch.Tensor:
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-        scores = F.relu(scores * self.softmax_scale)
-        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-
-        # Convert selection back to its token indices
-        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
+    # Convert selection back to its token indices
+    return select_indexer_tokens(scores, attention_mask, budget, **kwargs)
 
 
+@use_kernelized_func(score_and_select_indexer_tokens)
 class DeepseekV32Indexer(nn.Module):
     """
     DeepSeek Sparse Attention (DSA) indexer for selecting top-k tokens.
@@ -336,7 +331,6 @@ class DeepseekV32Indexer(nn.Module):
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
         self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
         self.softmax_scale = self.head_dim**-0.5
-        self.selector = DeepseekV32IndexerSelector(config)
 
     @torch.no_grad()
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -395,7 +389,9 @@ class DeepseekV32Indexer(nn.Module):
         weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
         weights = weights * self.n_heads**-0.5
 
-        return self.selector(q, k, weights, attention_mask, **kwargs)
+        return score_and_select_indexer_tokens(
+            q, k, weights, attention_mask, self.softmax_scale, self.index_topk, **kwargs
+        )
 
 
 class DeepseekV32Attention(AXK1Attention):
